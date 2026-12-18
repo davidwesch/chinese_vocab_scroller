@@ -115,7 +115,7 @@ class VocabConnector {
   Future<File?> _getAudioFromServer(String filePath) async {
     try {
       final url =
-          "https://huggingface.co/datasets/no7z/hsk-sentences-audio/resolve/main/$filePath?download=true";
+          "https://vocab-data.davidwesch.de/$vocabPath/$filePath?download=true";
       final response = await http.get(Uri.parse(url));
       if (response.statusCode == 200) {
         final dir = ApplicationDocumentsDirectory.path;
