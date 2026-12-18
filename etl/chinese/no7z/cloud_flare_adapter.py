@@ -20,6 +20,7 @@ BUCKET_NAME = "vocab-data"
 BUCKET_FOLDER = "chinese/no7z"
 LOCAL_DIR = Path("./etl/chinese/no7z/data/output")
 WORKERS = 32
+HASH_WORKERS = 16
 AUDIO_FOLDER = "audio"
 
 CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
@@ -66,6 +67,27 @@ def get_remote_sha256(s3, key: str) -> str | None:
             return None
 
         raise
+
+
+def check_audio_file(s3, file_path: Path, key: str, remote_exists: bool):
+    """Hash a local audio file and compare it with R2 metadata."""
+
+    local_hash = sha256_file(file_path)
+
+    remote_hash = (
+        get_remote_sha256(s3, key)
+        if remote_exists
+        else None
+    )
+
+    if remote_hash == local_hash:
+        return None
+
+    return (
+        file_path,
+        key,
+        {"source-sha256": local_hash},
+    )
 
 
 def list_existing(s3) -> set[str]:
@@ -119,7 +141,7 @@ def upload_to_cloudflare():
         config=Config(
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
-            max_pool_connections=WORKERS,
+            max_pool_connections=max(WORKERS, HASH_WORKERS),
             retries={"max_attempts": 5, "mode": "adaptive"},
         ),
     )
@@ -127,11 +149,9 @@ def upload_to_cloudflare():
     existing = list_existing(s3)  # ~10 requests instead of 10,000
     keep_keys: set[str] = set()
     jobs = []
+    audio_checks = []
 
     for i, file_path in enumerate(LOCAL_DIR.rglob("*")):
-        if i % 100 == 0:
-            print(f"Scanning local files: {i}...")
-
         if not file_path.is_file():
             continue
 
@@ -150,25 +170,31 @@ def upload_to_cloudflare():
         is_audio = relative_path.parts[0] == AUDIO_FOLDER
 
         if is_audio:
-            local_hash = sha256_file(file_path)
-
-            remote_hash = (
-                get_remote_sha256(s3, key)
-                if key in existing
-                else None
-            )
-
-            if remote_hash != local_hash:
-                jobs.append((
-                    file_path,
-                    key,
-                    {"source-sha256": local_hash},
-                ))
-
+            audio_checks.append((
+                file_path,
+                key,
+                key in existing,
+            ))
             continue
         
         # Metadata files always get re-uploaded; hashed files only if missing.
         jobs.append((file_path, key, None))
+
+    # Hash and check audio files in parallel.
+    with ThreadPoolExecutor(max_workers=HASH_WORKERS) as pool:
+        futures = [
+            pool.submit(check_audio_file, s3, path, key, remote_exists)
+            for path, key, remote_exists in audio_checks
+        ]
+
+        for n, future in enumerate(as_completed(futures), 1):
+            result = future.result()
+
+            if result is not None:
+                jobs.append(result)
+
+            if n % 500 == 0:
+                print(f"Checked {n}/{len(audio_checks)} audio files")
 
     print(f"{len(keep_keys)} local files, {len(jobs)} to upload, "
           f"{len(keep_keys) - len(jobs)} skipped.")
