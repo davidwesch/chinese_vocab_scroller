@@ -5,9 +5,10 @@ import sqlite3
 import zipfile
 
 DATA_PATH = Path("etl/chinese/no7z/data/")
+INPUT_PATH = DATA_PATH / "input/"
 TRANSFORM_PATH = DATA_PATH / "transform/"
-DB_TRANSFORM_PATH = TRANSFORM_PATH / "hsk.db"
 OUTPUT_PATH = DATA_PATH / "output/"
+DB_TRANSFORM_PATH = TRANSFORM_PATH / "hsk.db"
 JSONL_PATH = DATA_PATH / "input/data/train.jsonl"
 HSK7_FOLDERS = [
     "0000-0999", 
@@ -46,6 +47,7 @@ def convert_all():
     transform_audio_to_zip()
     create_schema_json()
     create_manifest()
+    copy_audio_files_to_output() # Copy output audio files after creating schema and manifest to not include them. Path to audio files is saved in sqlite db.
     print("HSK Transform process completed.")
 
 def create_manifest():
@@ -75,6 +77,15 @@ def create_schema_json():
 
     with open(schema_path, "rb") as f_in, open(schema_archive_path, "wb") as f_out:
         cctx.copy_stream(f_in, f_out)
+
+def copy_audio_files_to_output():
+    print("Copying audio files to output directory...")
+    for audio_files in INPUT_PATH.rglob("audio/**/*.mp3"):
+        if audio_files.is_file():
+            relative_path = audio_files.relative_to(INPUT_PATH)
+            output_file_path = OUTPUT_PATH / relative_path
+            output_file_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(audio_files, output_file_path)
 
 def remove_old_files():
     print("Removing old files...")
