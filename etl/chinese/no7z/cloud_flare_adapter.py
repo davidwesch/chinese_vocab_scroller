@@ -1,11 +1,15 @@
 import mimetypes
 import os
-from pathlib import Path
 import re
-from botocore.exceptions import ClientError
-from botocore.config import Config
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
 import boto3
+from botocore.config import Config
 from dotenv import load_dotenv
+
+import hashlib
+from botocore.exceptions import ClientError
 
 load_dotenv()
 
@@ -15,62 +19,95 @@ SECRET_ACCESS_KEY = os.environ["R2_SECRET_ACCESS_KEY"]
 BUCKET_NAME = "vocab-data"
 BUCKET_FOLDER = "chinese/no7z"
 LOCAL_DIR = Path("./etl/chinese/no7z/data/output")
+WORKERS = 32
+AUDIO_FOLDER = "audio"
 
 CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
 CACHE_SHORT = "public, max-age=60"
 HASHED_NAME = re.compile(r"^[0-9a-f]{64}\.[a-z0-9]+$")
 
-def is_hashed_name(file_name: str) -> bool:
-    return bool(HASHED_NAME.match(file_name))
 
-def cache_control_for(file_name: str) -> str:
-    # Only content-hashed names may be cached forever.
-    return CACHE_IMMUTABLE if is_hashed_name(file_name) else CACHE_SHORT
+def is_hashed_name(name: str) -> bool:
+    return bool(HASHED_NAME.match(name))
 
 
-def content_type_for(file_name: str) -> str:
-    return mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+def cache_control_for(name: str) -> str:
+    return CACHE_IMMUTABLE if is_hashed_name(name) else CACHE_SHORT
 
 
-def get_head(s3, key: str):
+def content_type_for(name: str) -> str:
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+def sha256_file(file_path: Path) -> str:
+    """Calculate SHA-256 without loading the entire file into memory."""
+    digest = hashlib.sha256()
+
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def get_remote_sha256(s3, key: str) -> str | None:
+    """Read the SHA-256 fingerprint stored in the remote object's metadata."""
     try:
-        return s3.head_object(Bucket=BUCKET_NAME, Key=key)
+        response = s3.head_object(
+            Bucket=BUCKET_NAME,
+            Key=key,
+        )
+        return response.get("Metadata", {}).get("source-sha256")
+
     except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey", "NotFound"):
+        error = exc.response.get("Error", {}).get("Code", "")
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+        if error in ("404", "NoSuchKey", "NotFound") or status == 404:
             return None
+
         raise
 
-def delete_leftovers(s3, keep_keys: set[str]):
+
+def list_existing(s3) -> set[str]:
+    existing = set()
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=BUCKET_NAME, Prefix=f"{BUCKET_FOLDER}/"):
+        for obj in page.get("Contents", []):
+            existing.add(obj["Key"])
+    return existing
+
+
+def upload_one(s3, file_path: Path, key: str, metadata=None):
+    extra_args = {
+        "CacheControl": cache_control_for(file_path.name),
+        "ContentType": content_type_for(file_path.name),
+    }
+
+    if metadata:
+        extra_args["Metadata"] = metadata
+
+    s3.upload_file(
+        str(file_path), 
+        BUCKET_NAME, 
+        key,
+        ExtraArgs=extra_args,
+    )
+    return key
+
+
+def delete_leftovers(s3, existing: set[str], keep_keys: set[str]):
     if not keep_keys:
         print("Nothing was uploaded or kept, refusing to delete anything.")
         return
-
-    # Trailing slash: only touch this folder, not e.g. "chinese/no7z-other/"
-    prefix = f"{BUCKET_FOLDER}/"
-    to_delete = []
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=BUCKET_NAME, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            if obj["Key"] not in keep_keys:
-                to_delete.append(obj["Key"])
-
-    if not to_delete:
-        return
-
-    if len(to_delete) < 20:
-        for key in to_delete:
-            print(f"Deleting: {key}")
-            s3.delete_object(Bucket=BUCKET_NAME, Key=key)
-    else:
-        print(f"Deleting {len(to_delete)} leftover objects in batches of 1000...")
-        for i in range(0, len(to_delete), 1000):
-            batch = to_delete[i : i + 1000]
-            s3.delete_objects(
-                Bucket=BUCKET_NAME,
-                Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True},
-            )
+    to_delete = sorted(existing - keep_keys)
+    for i in range(0, len(to_delete), 1000):
+        batch = to_delete[i:i + 1000]
+        s3.delete_objects(
+            Bucket=BUCKET_NAME,
+            Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True},
+        )
     print(f"Deleted {len(to_delete)} leftover object(s).")
+
 
 def upload_to_cloudflare():
     s3 = boto3.client(
@@ -82,50 +119,72 @@ def upload_to_cloudflare():
         config=Config(
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
+            max_pool_connections=WORKERS,
+            retries={"max_attempts": 5, "mode": "adaptive"},
         ),
     )
 
+    existing = list_existing(s3)  # ~10 requests instead of 10,000
     keep_keys: set[str] = set()
+    jobs = []
 
-    for file_path in LOCAL_DIR.rglob("*"):
+    for i, file_path in enumerate(LOCAL_DIR.rglob("*")):
+        if i % 100 == 0:
+            print(f"Scanning local files: {i}...")
+
         if not file_path.is_file():
             continue
 
-        key = f"{BUCKET_FOLDER}/{file_path.relative_to(LOCAL_DIR).as_posix()}"
+        relative_path = file_path.relative_to(LOCAL_DIR)
+        key = f"{BUCKET_FOLDER}/{relative_path.as_posix()}"
+
         keep_keys.add(key)
-        cache_control = cache_control_for(file_path.name)
-        content_type = content_type_for(file_path.name)
 
-        head = get_head(s3, key)
-        meta_data = not is_hashed_name(file_path.name)
+        # Rule 1: Hashed files are immutable.
+        if is_hashed_name(file_path.name):
+            if key not in existing:
+                jobs.append((file_path, key, None))
+            continue
 
-        if meta_data or head is None:
-            s3.upload_file(
-                str(file_path), 
-                BUCKET_NAME, 
-                key,
-                ExtraArgs={
-                    "CacheControl": cache_control,
-                    "ContentType": content_type
-                }
+        # Rule 2: Non-hashed files inside audio/.
+        is_audio = relative_path.parts[0] == AUDIO_FOLDER
+
+        if is_audio:
+            local_hash = sha256_file(file_path)
+
+            remote_hash = (
+                get_remote_sha256(s3, key)
+                if key in existing
+                else None
             )
-            print(f"Uploaded: {key}")
-        elif head.get("CacheControl") != cache_control:
-            # Already there, but without (or with the wrong) header:
-            # copy the object onto itself and replace the metadata.
-            s3.copy_object(
-                Bucket=BUCKET_NAME,
-                Key=key,
-                CopySource={"Bucket": BUCKET_NAME, "Key": key},
-                MetadataDirective="REPLACE",
-                CacheControl=cache_control,
-                ContentType=head.get("ContentType") or content_type,
-            )
-            print(f"Updated cache header: {key}")
-        else:
-            print(f"Skipped (already exists): {key}")
 
-    delete_leftovers(s3, keep_keys)
+            if remote_hash != local_hash:
+                jobs.append((
+                    file_path,
+                    key,
+                    {"source-sha256": local_hash},
+                ))
+
+            continue
+        
+        # Metadata files always get re-uploaded; hashed files only if missing.
+        jobs.append((file_path, key, None))
+
+    print(f"{len(keep_keys)} local files, {len(jobs)} to upload, "
+          f"{len(keep_keys) - len(jobs)} skipped.")
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [
+            pool.submit(upload_one, s3, p, k, metadata)
+            for p, k, metadata in jobs
+        ]
+        for n, fut in enumerate(as_completed(futures), 1):
+            fut.result()  # re-raises any upload error
+            if n % 100 == 0:
+                print(f"Uploaded {n}/{len(jobs)}")
+
+    delete_leftovers(s3, existing, keep_keys)
+
 
 if __name__ == "__main__":
     upload_to_cloudflare()

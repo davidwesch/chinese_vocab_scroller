@@ -81,11 +81,14 @@ def create_schema_json():
 def copy_audio_files_to_output():
     print("Copying audio files to output directory...")
     for audio_files in INPUT_PATH.rglob("audio/**/*.mp3"):
-        if audio_files.is_file():
-            relative_path = audio_files.relative_to(INPUT_PATH)
-            output_file_path = OUTPUT_PATH / relative_path
-            output_file_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(audio_files, output_file_path)
+        if  not audio_files.is_file():
+            continue
+        if "slow" in audio_files.name.lower():
+            continue
+        relative_path = audio_files.relative_to(INPUT_PATH)
+        output_file_path = OUTPUT_PATH / relative_path
+        output_file_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(audio_files, output_file_path)
 
 def remove_old_files():
     print("Removing old files...")
